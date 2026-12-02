@@ -1,0 +1,529 @@
+package com.example.rpgpower;
+
+import com.example.rpgpower.network.ModNetwork;
+import com.example.rpgpower.registry.ModItems;
+import com.mojang.logging.LogUtils;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+import net.minecraftforge.registries.DeferredRegister;
+import net.minecraftforge.registries.RegistryObject;
+import org.slf4j.Logger;
+
+@Mod(RpgPowerMod.MODID)
+public class RpgPowerMod {
+    public static final String MODID = "rpgpower";
+    public static final Logger LOGGER = LogUtils.getLogger();
+
+    public static final DeferredRegister<CreativeModeTab> TABS =
+            DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
+
+    public static final RegistryObject<CreativeModeTab> RPG_TAB = TABS.register("rpg_tab",
+            () -> CreativeModeTab.builder()
+                    .title(Component.translatable("itemGroup.rpgpower"))
+                    .icon(() -> new ItemStack(ModItems.XIAN_DAN.get()))
+                    .displayItems((params, output) -> {
+                        output.accept(ModItems.JUQI_DAN.get());
+                        output.accept(ModItems.POJING_DAN.get());
+                        output.accept(ModItems.XISUI_DAN.get());
+                        output.accept(ModItems.XIAN_DAN.get());
+                        output.accept(ModItems.SHEN_DAN.get());
+                    })
+                    .build());
+
+    public RpgPowerMod() {
+        IEventBus modBus = FMLJavaModLoadingContext.get().getModEventBus();
+        ModItems.ITEMS.register(modBus);
+        TABS.register(modBus);
+        ModNetwork.register();
+    }
+}
+package com.example.rpgpower.power;
+
+import com.example.rpgpower.network.ModNetwork;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.player.Player;
+
+import java.util.UUID;
+
+public class PowerSystem {
+    public static final String NBT_KEY = "RpgPower";
+
+    private static final UUID ATK_UUID = UUID.fromString("8f0f1a10-0000-4000-8000-000000000001");
+    private static final UUID HP_UUID  = UUID.fromString("8f0f1a10-0000-4000-8000-000000000002");
+    private static final UUID SPD_UUID = UUID.fromString("8f0f1a10-0000-4000-8000-000000000003");
+
+    private static final int[]    THRESHOLDS = {0, 100, 300, 700, 1500, 3000, 6000, 12000, 24000, 50000};
+    private static final String[] REALM_KEYS = {
+            "realm.rpgpower.mortal", "realm.rpgpower.qi", "realm.rpgpower.foundation",
+            "realm.rpgpower.golden_core", "realm.rpgpower.nascent", "realm.rpgpower.spirit",
+            "realm.rpgpower.void", "realm.rpgpower.merge", "realm.rpgpower.mahayana",
+            "realm.rpgpower.tribulation"
+    };
+
+    public static int getPower(Player player) {
+        return player.getPersistentData().getInt(NBT_KEY);
+    }
+
+    public static void setPower(Player player, int value) {
+        int oldPower = getPower(player);
+        int newPower = Math.max(0, value);
+        player.getPersistentData().putInt(NBT_KEY, newPower);
+        applyModifiers(player);
+
+        if (player instanceof ServerPlayer sp) {
+            ModNetwork.syncPower(sp);
+
+            if (getRealmIndex(newPower) > getRealmIndex(oldPower)) {
+                sp.displayClientMessage(
+                        Component.translatable("message.rpgpower.breakthrough", getRealmName(newPower)),
+                        false);
+                sp.level().playSound(null, sp.getX(), sp.getY(), sp.getZ(),
+                        SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, 0.7F);
+            }
+        }
+    }
+
+    public static void addPower(Player player, int amount) {
+        setPower(player, getPower(player) + amount);
+    }
+
+    /** 根据战力刷新属性修饰符 */
+    public static void applyModifiers(Player player) {
+        int power = getPower(player);
+        double atkBonus = power / 100.0;
+        double hpBonus  = (power / 500.0) * 2.0;
+        double spdBonus = (power / 1000.0) * 0.02;
+
+        setModifier(player.getAttribute(Attributes.ATTACK_DAMAGE),   ATK_UUID, "rpg_power_atk", atkBonus, AttributeModifier.Operation.ADDITION);
+        setModifier(player.getAttribute(Attributes.MAX_HEALTH),     HP_UUID,  "rpg_power_hp",  hpBonus,  AttributeModifier.Operation.ADDITION);
+        setModifier(player.getAttribute(Attributes.MOVEMENT_SPEED), SPD_UUID, "rpg_power_spd", spdBonus, AttributeModifier.Operation.MULTIPLY_TOTAL);
+    }
+
+    private static void setModifier(AttributeInstance inst, UUID id, String name,
+                                    double amount, AttributeModifier.Operation op) {
+        if (inst == null) return;
+        inst.removeModifier(id);
+        if (amount > 0) {
+            inst.addTransientModifier(new AttributeModifier(id, name, amount, op));
+        }
+    }
+
+    public static int getRealmIndex(int power) {
+        int idx = 0;
+        for (int i = 0; i < THRESHOLDS.length; i++) {
+            if (power >= THRESHOLDS[i]) idx = i;
+        }
+        return idx;
+    }
+package com.example.rpgpower.item;
+
+import com.example.rpgpower.power.PowerSystem;
+import net.minecraft.network.chat.Component;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResultHolder;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+
+public class PowerPillItem extends Item {
+    private final int powerAmount;
+
+    public PowerPillItem(Properties properties, int powerAmount) {
+        super(properties);
+        this.powerAmount = powerAmount;
+    }
+
+    @Override
+    public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+        ItemStack stack = player.getItemInHand(hand);
+        if (!level.isClientSide) {
+            PowerSystem.addPower(player, powerAmount);
+            player.displayClientMessage(
+                    Component.translatable("message.rpgpower.gain_power",
+                            powerAmount, PowerSystem.getPower(player)), true);
+            level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                    SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 0.6F, 1.4F);
+            player.getCooldowns().addCooldown(this, 15);
+            if (!player.getAbilities().instabuild) {
+                stack.shrink(1);
+            }
+        }
+        return InteractionResultHolder.sidedSuccess(stack, level.isClientSide);
+    }
+
+    @Override
+    public boolean isFoil(ItemStack stack) {
+        return true;
+    }
+}
+    public static Component getRealmName(int power) {
+        return Component.translatable(REALM_KEYS[getRealmIndex(power)]);
+    }
+}
+package com.example.rpgpower.registry;
+
+import com.example.rpgpower.RpgPowerMod;
+import com.example.rpgpower.item.PowerPillItem;
+import net.minecraft.world.item.Item;
+import net.minecraftforge.registries.DeferredRegister;
+import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraftforge.registries.RegistryObject;
+
+public class ModItems {
+    public static final DeferredRegister<Item> ITEMS =
+            DeferredRegister.create(ForgeRegistries.ITEMS, RpgPowerMod.MODID);
+
+    public static final RegistryObject<Item> JUQI_DAN   = ITEMS.register("juqi_dan",   () -> new PowerPillItem(new Item.Properties().stacksTo(64), 10));
+    public static final RegistryObject<Item> POJING_DAN = ITEMS.register("pojing_dan", () -> new PowerPillItem(new Item.Properties().stacksTo(32), 50));
+    public static final RegistryObject<Item> XISUI_DAN  = ITEMS.register("xisui_dan",  () -> new PowerPillItem(new Item.Properties().stacksTo(16), 250));
+    public static final RegistryObject<Item> XIAN_DAN   = ITEMS.register("xian_dan",   () -> new PowerPillItem(new Item.Properties().stacksTo(8),  1000));
+    public static final RegistryObject<Item> SHEN_DAN   = ITEMS.register("shen_dan",   () -> new PowerPillItem(new Item.Properties().stacksTo(4),  5000));
+}
+package com.example.rpgpower.event;
+
+import com.example.rpgpower.RpgPowerMod;
+import com.example.rpgpower.network.ModNetwork;
+import com.example.rpgpower.power.PowerSystem;
+import com.example.rpgpower.registry.ModItems;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
+import net.minecraft.world.entity.boss.wither.WitherBoss;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.event.entity.living.LivingDeathEvent;
+import net.minecraftforge.event.entity.living.LivingDropsEvent;
+import net.minecraftforge.event.entity.living.LivingHurtEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+@Mod.EventBusSubscriber(modid = RpgPowerMod.MODID)
+public class PowerEventHandler {
+
+    /** 登录时刷新属性并同步 HUD 数据 */
+    @SubscribeEvent
+    public static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            PowerSystem.applyModifiers(player);
+            ModNetwork.syncPower(player);
+        }
+    }
+
+    /** 死亡重生后保留战力 */
+    @SubscribeEvent
+    public static void onClone(PlayerEvent.Clone event) {
+        Player original = event.getOriginal();
+        Player clone = event.getEntity();
+        int power = original.getPersistentData().getInt(PowerSystem.NBT_KEY);
+        clone.getPersistentData().putInt(PowerSystem.NBT_KEY, power);
+        PowerSystem.applyModifiers(clone);
+    }
+
+    /** 击杀怪物涨战力 */
+    @SubscribeEvent
+    public static void onLivingDeath(LivingDeathEvent event) {
+        if (event.getEntity().level().isClientSide()) return;
+        if (!(event.getSource().getEntity() instanceof ServerPlayer player)) return;
+
+        LivingEntity victim = event.getEntity();
+        if (victim == player) return;
+
+        int gain;
+        if (victim instanceof EnderDragon)      gain = 5000;
+        else if (victim instanceof WitherBoss)  gain = 3000;
+        else if (victim instanceof Monster)     gain = Math.max(1, (int) (victim.getMaxHealth() / 2.0F));
+        else return;
+
+        PowerSystem.addPower(player, gain);
+        player.displayClientMessage(
+                Component.translatable("message.rpgpower.kill_gain", victim.getDisplayName(), gain), true);
+    }
+
+    /** 怪物掉落丹药 */
+    @SubscribeEvent
+    public static void onDrops(LivingDropsEvent event) {
+        if (event.getEntity().level().isClientSide()) return;
+        if (!(event.getEntity() instanceof Monster monster)) return;
+        if (!(event.getSource().getEntity() instanceof ServerPlayer player)) return;
+
+        RandomSource rand = player.getRandom();
+        if (rand.nextFloat() >= 0.20F) return;
+
+        ItemStack drop = rollPill(rand, PowerSystem.getPower(player));
+        event.getDrops().add(new ItemEntity(monster.level(),
+                monster.getX(), monster.getY() + 0.5, monster.getZ(), drop));
+    }
+
+    private static ItemStack rollPill(RandomSource rand, int power) {
+        float r = rand.nextFloat();
+        if (power < 100) {
+            return new ItemStack(r < 0.9F ? ModItems.JUQI_DAN.get() : ModItems.POJING_DAN.get());
+        } else if (power < 500) {
+            if (r < 0.60F) return new ItemStack(ModItems.JUQI_DAN.get());
+            if (r < 0.95F) return new ItemStack(ModItems.POJING_DAN.get());
+            return new ItemStack(ModItems.XISUI_DAN.get());
+        } else if (power < 2000) {
+            if (r < 0.50F) return new ItemStack(ModItems.POJING_DAN.get());
+            if (r < 0.90F) return new ItemStack(ModItems.XISUI_DAN.get());
+            return new ItemStack(ModItems.XIAN_DAN.get());
+        } else {
+            if (r < 0.50F) return new ItemStack(ModItems.XISUI_DAN.get());
+            if (r < 0.85F) return new ItemStack(ModItems.XIAN_DAN.get());
+            return new ItemStack(ModItems.SHEN_DAN.get());
+        }
+    }
+
+    /** 战力减伤：每 100 战力 -0.5% 伤害，上限 50% */
+    @SubscribeEvent
+    public static void onLivingHurt(LivingHurtEvent event) {
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        int power = PowerSystem.getPower(player);
+        if (power <= 0) return;
+        float reduction = Math.min(0.5F, power / 100.0F * 0.005F);
+        event.setAmount(event.getAmount() * (1.0F - reduction));
+    }
+}
+package com.example.rpgpower.event;
+
+import com.example.rpgpower.RpgPowerMod;
+import com.example.rpgpower.power.PowerSystem;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+@Mod.EventBusSubscriber(modid = RpgPowerMod.MODID)
+public class PowerCommandHandler {
+
+    @SubscribeEvent
+    public static void onRegisterCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(
+                Commands.literal("power")
+                        .then(Commands.literal("get").executes(ctx -> {
+                            ServerPlayer p = ctx.getSource().getPlayerOrException();
+                            int power = PowerSystem.getPower(p);
+                            ctx.getSource().sendSuccess(() ->
+                                    Component.translatable("command.rpgpower.get",
+                                            power, PowerSystem.getRealmName(power)), false);
+                            return 1;
+                        }))
+                        .then(Commands.literal("add")
+                                .requires(s -> s.hasPermission(2))
+                                .then(Commands.argument("amount", IntegerArgumentType.integer())
+                                        .executes(ctx -> {
+                                            ServerPlayer p = ctx.getSource().getPlayerOrException();
+                                            int amount = IntegerArgumentType.getInteger(ctx, "amount");
+                                            PowerSystem.addPower(p, amount);
+                                            ctx.getSource().sendSuccess(() ->
+                                                    Component.literal("战力 +" + amount), true);
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("set")
+                                .requires(s -> s.hasPermission(2))
+                                .then(Commands.argument("value", IntegerArgumentType.integer(0))
+                                        .executes(ctx -> {
+                                            ServerPlayer p = ctx.getSource().getPlayerOrException();
+                                            int value = IntegerArgumentType.getInteger(ctx, "value");
+                                            PowerSystem.setPower(p, value);
+                                            ctx.getSource().sendSuccess(() ->
+                                                    Component.literal("战力设为 " + value), true);
+                                            return 1;
+                                        })))
+        );
+    }
+}
+package com.example.rpgpower.network;
+
+import com.example.rpgpower.RpgPowerMod;
+import com.example.rpgpower.power.PowerSystem;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraftforge.network.NetworkRegistry;
+import net.minecraftforge.network.PacketDistributor;
+import net.minecraftforge.network.simple.SimpleChannel;
+
+public class ModNetwork {
+    private static final String VERSION = "1";
+
+    public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
+            new ResourceLocation(RpgPowerMod.MODID, "main"),
+            () -> VERSION, VERSION::equals, VERSION::equals);
+
+    public static void register() {
+        int id = 0;
+        CHANNEL.registerMessage(id++, SyncPowerPacket.class,
+                SyncPowerPacket::encode, SyncPowerPacket::decode, SyncPowerPacket::handle);
+    }
+
+    public static void syncPower(ServerPlayer player) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
+                new SyncPowerPacket(PowerSystem.getPower(player)));
+  package com.example.rpgpower.network;
+
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.fml.DistExecutor;
+import net.minecraftforge.network.NetworkEvent;
+
+import java.util.function.Supplier;
+
+public class SyncPowerPacket {
+    private final int power;
+
+    public SyncPowerPacket(int power) { this.power = power; }
+
+    public static void encode(SyncPowerPacket msg, FriendlyByteBuf buf) {
+        buf.writeVarInt(msg.power);
+    }
+
+    public static SyncPowerPacket decode(FriendlyByteBuf buf) {
+        return new SyncPowerPacket(buf.readVarInt());
+    }
+
+    public static void handle(SyncPowerPacket msg, Supplier<NetworkEvent.Context> ctx) {
+        NetworkEvent.Context context = ctx.get();
+        context.enqueueWork(() ->
+                DistExecutor.unsafeRunWhenOn(Dist.CLIENT,
+                        () -> () -> com.example.rpgpower.client.ClientPowerCache.setPower(msg.power)));
+        context.setPacketHandled(true);
+    }
+}  }
+}
+package com.example.rpgpower.client;
+
+public class ClientPowerCache {
+    private static int power = 0;
+    public static void setPower(int value) { power = value; }
+    public static int getPower() { return power; }
+}
+
+package com.example.rpgpower.event.client;
+
+import com.example.rpgpower.RpgPowerMod;
+import com.example.rpgpower.client.ClientPowerCache;
+import com.example.rpgpower.power.PowerSystem;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RenderGuiEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+@Mod.EventBusSubscriber(modid = RpgPowerMod.MODID, value = Dist.CLIENT)
+public class PowerHudRenderer {
+
+    @SubscribeEvent
+    public static void onRenderGui(RenderGuiEvent.Post event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.options.hideGui) return;
+
+        GuiGraphics gui = event.getGuiGraphics();
+        int power = ClientPowerCache.getPower();
+        int width = event.getWindow().getGuiScaledWidth();
+
+        String realm = PowerSystem.getRealmName(power).getString();
+        String text = "⚡ " + power + "  [" + realm + "]";
+        int x = width - mc.font.width(text) - 6;
+
+        gui.drawString(mc.font, text, x, 6, 0xFFD700, true);
+    }
+}
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+
+[[mods]]
+modId="rpgpower"
+version="1.0.0"
+displayName="RPG 战力系统"
+description='''
+打怪、吃丹、涨战力。
+'''
+
+[[dependencies.rpgpower]]
+    modId="forge"
+    mandatory=true
+    versionRange="[47,)"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.rpgpower]]
+    modId="minecraft"
+    mandatory=true
+    versionRange="[1.20.1,1.21)"
+    ordering="NONE"
+    side="BOTH"
+{ "pack": { "description": "rpgpower resources", "pack_format": 15 } }
+{
+  "item.rpgpower.juqi_dan": "聚气丹",
+  "item.rpgpower.pojing_dan": "破境丹",
+  "item.rpgpower.xisui_dan": "洗髓丹",
+  "item.rpgpower.xian_dan": "仙丹",
+  "item.rpgpower.shen_dan": "神丹",
+  "itemGroup.rpgpower": "战力 RPG",
+
+  "message.rpgpower.gain_power": "服下丹药，战力 +%s（当前战力：%s）",
+  "message.rpgpower.kill_gain": "击杀 %s，战力 +%s",
+  "message.rpgpower.breakthrough": "✦ 境界突破！当前境界：%s ✦",
+
+  "command.rpgpower.get": "战力: %s  [%s]",
+
+  "realm.rpgpower.mortal": "凡人",
+  "realm.rpgpower.qi": "练气期",
+  "realm.rpgpower.foundation": "筑基期",
+  "realm.rpgpower.golden_core": "金丹期",
+  "realm.rpgpower.nascent": "元婴期",
+  "realm.rpgpower.spirit": "化神期",
+  "realm.rpgpower.void": "炼虚期",
+  "realm.rpgpower.merge": "合体期",
+  "realm.rpgpower.mahayana": "大乘期",
+  "realm.rpgpower.tribulation": "渡劫期"
+}
+{
+  "item.rpgpower.juqi_dan": "Qi Gathering Pill",
+  "item.rpgpower.pojing_dan": "Realm Breaking Pill",
+  "item.rpgpower.xisui_dan": "Marrow Cleansing Pill",
+  "item.rpgpower.xian_dan": "Immortal Pill",
+  "item.rpgpower.shen_dan": "Divine Pill",
+  "itemGroup.rpgpower": "Combat Power RPG",
+
+  "message.rpgpower.gain_power": "Power +%s (Current: %s)",
+  "message.rpgpower.kill_gain": "Slew %s, Power +%s",
+  "message.rpgpower.breakthrough": "✦ Breakthrough! Realm: %s ✦",
+
+  "command.rpgpower.get": "Power: %s  [%s]",
+
+  "realm.rpgpower.mortal": "Mortal",
+  "realm.rpgpower.qi": "Qi Refining",
+  "realm.rpgpower.foundation": "Foundation",
+  "realm.rpgpower.golden_core": "Golden Core",
+  "realm.rpgpower.nascent": "Nascent Soul",
+  "realm.rpgpower.spirit": "Spirit Transformation",
+  "realm.rpgpower.void": "Void Refining",
+  "realm.rpgpower.merge": "Integration",
+  "realm.rpgpower.mahayana": "Mahayana",
+  "realm.rpgpower.tribulation": "Tribulation"
+}
+{ "parent": "minecraft:item/generated", "textures": { "layer0": "minecraft:item/gold_nugget" } }
