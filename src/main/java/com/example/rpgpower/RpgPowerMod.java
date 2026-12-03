@@ -20,14 +20,14 @@ import net.minecraft.world.entity.boss.wither.WitherBoss;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.CreativeModeTab;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.entity.projectile.Snowball;
+import net.minecraft.world.item.*;
 import net.minecraft.world.level.Level;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RenderGuiEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.living.LivingDropsEvent;
 import net.minecraftforge.event.entity.living.LivingHurtEvent;
@@ -50,22 +50,26 @@ import java.util.function.Supplier;
 @Mod(RpgPowerMod.MODID)
 public class RpgPowerMod {
     public static final String MODID = "rpgpower";
-    public static final String NBT_KEY = "RpgPower";
+    public static final String NBT_POWER = "RpgPower";
+    public static final String NBT_MULTI = "RpgMultiplier"; // 倍率
+    
     public static final DeferredRegister<Item> ITEMS = DeferredRegister.create(ForgeRegistries.ITEMS, MODID);
     public static final DeferredRegister<CreativeModeTab> TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
 
     public static final RegistryObject<Item> JUQI = ITEMS.register("juqi", () -> new PowerPillItem(10));
     public static final RegistryObject<Item> POJING = ITEMS.register("pojing", () -> new PowerPillItem(50));
-    public static final RegistryObject<Item> XISUI = ITEMS.register("xisui", () -> new PowerPillItem(250));
     public static final RegistryObject<Item> XIAN = ITEMS.register("xian", () -> new PowerPillItem(1000));
-    public static final RegistryObject<Item> SHEN = ITEMS.register("shen", () -> new PowerPillItem(5000));
+    
+    // 新增：卷轴 和 小手枪
+    public static final RegistryObject<Item> SCROLL = ITEMS.register("scroll", () -> new ScrollItem(new Item.Properties().stacksTo(1)));
+    public static final RegistryObject<Item> PISTOL = ITEMS.register("pistol", () -> new GunItem(new Item.Properties().durability(1000)));
 
     public static final RegistryObject<CreativeModeTab> TAB = TABS.register("tab", () -> CreativeModeTab.builder()
             .title(Component.literal("战力 RPG"))
             .icon(() -> new ItemStack(XIAN.get()))
             .displayItems((params, output) -> {
-                output.accept(JUQI.get()); output.accept(POJING.get());
-                output.accept(XISUI.get()); output.accept(XIAN.get()); output.accept(SHEN.get());
+                output.accept(JUQI.get()); output.accept(POJING.get()); output.accept(XIAN.get());
+                output.accept(SCROLL.get()); output.accept(PISTOL.get());
             }).build());
 
     public RpgPowerMod() {
@@ -76,6 +80,9 @@ public class RpgPowerMod {
         ModNetwork.register();
     }
 
+    // ================== 自定义物品 ==================
+    
+    // 丹药物品
     public static class PowerPillItem extends Item {
         private final int powerAmount;
         public PowerPillItem(int powerAmount) {
@@ -87,72 +94,146 @@ public class RpgPowerMod {
             ItemStack stack = player.getItemInHand(hand);
             if (!level.isClientSide) {
                 PowerSystem.addPower(player, powerAmount);
-                player.displayClientMessage(Component.literal("服下丹药，战力 +" + powerAmount + "（当前战力：" + PowerSystem.getPower(player) + "）"), true);
+                player.displayClientMessage(Component.literal("§a战力 +" + powerAmount + " (当前: " + PowerSystem.formatPower(PowerSystem.getPower(player)) + ")"), true);
                 level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 0.6F, 1.4F);
-                player.getCooldowns().addCooldown(this, 15);
                 if (!player.getAbilities().instabuild) stack.shrink(1);
             }
             return InteractionResultHolder.sidedSuccess(stack, level.isClientSide);
         }
-        @Override
-        public boolean isFoil(ItemStack stack) { return true; }
     }
 
+    // 卷轴物品：右键查看战力
+    public static class ScrollItem extends Item {
+        public ScrollItem(Properties p) { super(p); }
+        @Override
+        public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+            if (!level.isClientSide) {
+                player.sendSystemMessage(Component.literal("§e=== 战力探查卷轴 ==="));
+                player.sendSystemMessage(Component.literal("§6总战力: §c" + PowerSystem.formatPower(PowerSystem.getPower(player))));
+                player.sendSystemMessage(Component.literal("§b当前境界: §d" + PowerSystem.getRealmName(PowerSystem.getPower(player))));
+            }
+            return InteractionResultHolder.success(player.getItemInHand(hand));
+        }
+    }
+
+    // 小手枪（用原版雪球发射器逻辑代替，无弹药限制）
+    public static class GunItem extends Item {
+        public GunItem(Properties p) { super(p); }
+        @Override
+        public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+            if (!level.isClientSide) {
+                Snowball bullet = new Snowball(level, player);
+                bullet.setPos(player.getX(), player.getEyeY() - 0.1, player.getZ());
+                bullet.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 3.0F, 1.0F); // 速度
+                
+                // 让子弹打人带战力加成（这里简单模拟，伤害 = 基础伤害 * 倍率）
+                int power = PowerSystem.getPower(player);
+                float damage = 5.0F + (power / 100.0F);
+                bullet.setBaseDamage(damage); 
+                
+                level.addFreshEntity(bullet);
+                level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.GENERIC_EXPLODE, SoundSource.PLAYERS, 0.5F, 2.0F);
+            }
+            return InteractionResultHolder.sidedSuccess(player.getItemInHand(hand), level.isClientSide);
+        }
+    }
+
+    // ================== 核心系统与逻辑 ==================
     public static class PowerSystem {
         private static final UUID ATK = UUID.fromString("8f0f1a10-0000-4000-8000-000000000001");
-        private static final UUID HP  = UUID.fromString("8f0f1a10-0000-4000-8000-000000000002");
-        private static final UUID SPD = UUID.fromString("8f0f1a10-0000-4000-8000-000000000003");
-        public static int getPower(Player p) { return p.getPersistentData().getInt(NBT_KEY); }
+        
+        public static int getPower(Player p) { return p.getPersistentData().getInt(NBT_POWER); }
+        public static int getMultiplier(Player p) { return Math.max(1, p.getPersistentData().getInt(NBT_MULTI)); }
+
+        // 战力格式化：个十百千万...无敌御天
+        public static String formatPower(int power) {
+            if (power < 10000) return power + "";
+            String[] units = {"万", "亿", "兆", "京", "垓", "秭", "穰", "沟", "涧", "正", "载", "恒河沙", "无敌", "御天"};
+            double val = power;
+            int unitIndex = -1;
+            while (val >= 10000 && unitIndex < units.length - 1) {
+                val /= 10000.0;
+                unitIndex++;
+            }
+            return String.format("%.2f %s", val, units[unitIndex]);
+        }
+
         public static void setPower(Player p, int val) {
             int old = getPower(p);
             int valMax = Math.max(0, val);
-            p.getPersistentData().putInt(NBT_KEY, valMax);
+            p.getPersistentData().putInt(NBT_POWER, valMax);
             applyModifiers(p);
             if (p instanceof ServerPlayer sp) {
                 ModNetwork.syncPower(sp);
                 if (getRealmIndex(valMax) > getRealmIndex(old)) {
-                    sp.displayClientMessage(Component.literal("✦ 境界突破！当前境界：" + getRealmName(valMax) + " ✦"), false);
+                    sp.displayClientMessage(Component.literal("§d✦ 境界突破！当前境界：" + getRealmName(valMax) + " ✦"), false);
                     sp.level().playSound(null, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, 0.7F);
                 }
             }
         }
-        public static void addPower(Player p, int amt) { setPower(p, getPower(p) + amt); }
+
+        public static void addPower(Player p, int amt) { 
+            setPower(p, getPower(p) + (amt * getMultiplier(p))); 
+        }
+
         public static void applyModifiers(Player p) {
             int pow = getPower(p);
-            setMod(p.getAttribute(Attributes.ATTACK_DAMAGE), ATK, "rpg_atk", pow / 100.0, AttributeModifier.Operation.ADDITION);
-            setMod(p.getAttribute(Attributes.MAX_HEALTH), HP, "rpg_hp", (pow / 500.0) * 2.0, AttributeModifier.Operation.ADDITION);
-            setMod(p.getAttribute(Attributes.MOVEMENT_SPEED), SPD, "rpg_spd", (pow / 1000.0) * 0.02, AttributeModifier.Operation.MULTIPLY_TOTAL);
+            AttributeInstance atk = p.getAttribute(Attributes.ATTACK_DAMAGE);
+            if (atk != null) {
+                atk.removeModifier(ATK);
+                atk.addTransientModifier(new AttributeModifier(ATK, "rpg_atk", (pow / 100.0), AttributeModifier.Operation.ADDITION));
+            }
         }
-        private static void setMod(AttributeInstance inst, UUID id, String name, double amt, AttributeModifier.Operation op) {
-            if (inst == null) return;
-            inst.removeModifier(id);
-            if (amt > 0) inst.addTransientModifier(new AttributeModifier(id, name, amt, op));
-        }
+
         public static int getRealmIndex(int p) {
-            int[] t = {0, 100, 300, 700, 1500, 3000, 6000, 12000, 24000, 50000};
+            int[] t = {0, 10000, 100000, 1000000, 10000000, 100000000};
             int idx = 0;
             for (int i = 0; i < t.length; i++) if (p >= t[i]) idx = i;
             return idx;
         }
+
         public static String getRealmName(int p) {
-            String[] names = {"凡人", "练气期", "筑基期", "金丹期", "元婴期", "化神期", "炼虚期", "合体期", "大乘期", "渡劫期"};
+            String[] names = {"凡人", "练气期", "筑基期", "金丹期", "元婴期", "大乘期"};
             return names[getRealmIndex(p)];
         }
     }
 
+    // ================== 事件监听 ==================
     @SubscribeEvent
     public void onLogin(PlayerEvent.PlayerLoggedInEvent e) {
         if (e.getEntity() instanceof ServerPlayer p) {
             PowerSystem.applyModifiers(p);
             ModNetwork.syncPower(p);
+            // 出生送小手枪和卷轴
+            if (!p.getPersistentData().getBoolean("RpgFirstJoin")) {
+                p.addItem(new ItemStack(SCROLL.get()));
+                p.addItem(new ItemStack(PISTOL.get()));
+                p.getPersistentData().putBoolean("RpgFirstJoin", true);
+            }
         }
     }
+
     @SubscribeEvent
     public void onClone(PlayerEvent.Clone e) {
-        int pow = e.getOriginal().getPersistentData().getInt(NBT_KEY);
-        e.getEntity().getPersistentData().putInt(NBT_KEY, pow);
+        int pow = e.getOriginal().getPersistentData().getInt(NBT_POWER);
+        int mul = e.getOriginal().getPersistentData().getInt(NBT_MULTI);
+        e.getEntity().getPersistentData().putInt(NBT_POWER, pow);
+        e.getEntity().getPersistentData().putInt(NBT_MULTI, mul);
         PowerSystem.applyModifiers(e.getEntity());
     }
+
+    // 挂机池：泡在水里加战力
+    @SubscribeEvent
+    public void onTick(TickEvent.PlayerTickEvent e) {
+        if (e.phase == TickEvent.Phase.END && !e.player.level().isClientSide) {
+            Player p = e.player;
+            if (p.isInWater() && p.tickCount % 20 == 0) {
+                PowerSystem.addPower(p, 10); // 每秒加 10 点基础战力
+                p.displayClientMessage(Component.literal("§b挂机中...战力增加！"), true);
+            }
+        }
+    }
+
     @SubscribeEvent
     public void onKill(LivingDeathEvent e) {
         if (e.getEntity().level().isClientSide() || !(e.getSource().getEntity() instanceof ServerPlayer p) || e.getEntity() == p) return;
@@ -162,39 +243,42 @@ public class RpgPowerMod {
         else if (v instanceof WitherBoss) gain = 3000;
         else if (v instanceof Monster) gain = Math.max(1, (int) (v.getMaxHealth() / 2.0F));
         else return;
+        
         PowerSystem.addPower(p, gain);
-        p.displayClientMessage(Component.literal("击杀 " + v.getDisplayName().getString() + "，战力 +" + gain), true);
+        // 杀怪增加倍率（极小概率）
+        if (p.getRandom().nextFloat() < 0.05F) {
+            int newMul = PowerSystem.getMultiplier(p) + 1;
+            p.getPersistentData().putInt(NBT_MULTI, newMul);
+            p.sendSystemMessage(Component.literal("§6【倍率提升】当前倍率: x" + newMul));
+        }
+        p.displayClientMessage(Component.literal("§a击杀 " + v.getDisplayName().getString() + "，战力 +" + (gain * PowerSystem.getMultiplier(p))), true);
     }
+
     @SubscribeEvent
     public void onDrops(LivingDropsEvent e) {
         if (e.getEntity().level().isClientSide() || !(e.getEntity() instanceof Monster m) || !(e.getSource().getEntity() instanceof ServerPlayer p)) return;
         if (p.getRandom().nextFloat() >= 0.20F) return;
-        int pow = PowerSystem.getPower(p);
-        float r = p.getRandom().nextFloat();
-        ItemStack drop = new ItemStack(JUQI.get());
-        if (pow < 100) drop = new ItemStack(r < 0.9F ? JUQI.get() : POJING.get());
-        else if (pow < 500) drop = new ItemStack(r < 0.6F ? JUQI.get() : (r < 0.95F ? POJING.get() : XISUI.get()));
-        else if (pow < 2000) drop = new ItemStack(r < 0.5F ? POJING.get() : (r < 0.9F ? XISUI.get() : XIAN.get()));
-        else drop = new ItemStack(r < 0.5F ? XISUI.get() : (r < 0.85F ? XIAN.get() : SHEN.get()));
-        e.getDrops().add(new ItemEntity(m.level(), m.getX(), m.getY() + 0.5, m.getZ(), drop));
+        e.getDrops().add(new ItemEntity(m.level(), m.getX(), m.getY() + 0.5, m.getZ(), new ItemStack(JUQI.get())));
     }
+
     @SubscribeEvent
     public void onHurt(LivingHurtEvent e) {
         if (e.getEntity() instanceof ServerPlayer p) {
             int pow = PowerSystem.getPower(p);
             if (pow > 0) {
-                float reduction = Math.min(0.5F, pow / 100.0F * 0.005F);
+                float reduction = Math.min(0.8F, pow / 1000.0F * 0.01F);
                 e.setAmount(e.getAmount() * (1.0F - reduction));
             }
         }
     }
+
     @SubscribeEvent
     public void onCommands(RegisterCommandsEvent e) {
         e.getDispatcher().register(Commands.literal("power")
             .then(Commands.literal("get").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 int pow = PowerSystem.getPower(p);
-                c.getSource().sendSuccess(() -> Component.literal("战力: " + pow + " [" + PowerSystem.getRealmName(pow) + "]"), false);
+                c.getSource().sendSuccess(() -> Component.literal("§e战力: §c" + PowerSystem.formatPower(pow) + " §b(倍率: x" + PowerSystem.getMultiplier(p) + ")"), false);
                 return 1;
             })).then(Commands.literal("add").requires(s -> s.hasPermission(2)).then(Commands.argument("amt", IntegerArgumentType.integer()).executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
@@ -205,6 +289,7 @@ public class RpgPowerMod {
             }))));
     }
 
+    // ================== 网络同步 & HUD ==================
     public static class ModNetwork {
         private static final SimpleChannel CH = NetworkRegistry.newSimpleChannel(new ResourceLocation(MODID, "main"), () -> "1", "1"::equals, "1"::equals);
         public static void register() { CH.registerMessage(0, SyncPowerPacket.class, SyncPowerPacket::encode, SyncPowerPacket::decode, SyncPowerPacket::handle); }
@@ -230,8 +315,8 @@ public class RpgPowerMod {
         public static void onRender(RenderGuiEvent.Post e) {
             var mc = net.minecraft.client.Minecraft.getInstance();
             if (mc.player == null || mc.options.hideGui) return;
-            String text = "⚡ " + power + " [" + PowerSystem.getRealmName(power) + "]";
-            e.getGuiGraphics().drawString(mc.font, text, e.getWindow().getGuiScaledWidth() - mc.font.width(text) - 6, 6, 0xFFD700, true);
+            String text = "§6⚡ " + PowerSystem.formatPower(power) + " §e[" + PowerSystem.getRealmName(power) + "]";
+            e.getGuiGraphics().drawString(mc.font, text, e.getWindow().getGuiScaledWidth() - mc.font.width(text) - 6, 6, 0xFFFFFF, true);
         }
     }
-                  }
+}
