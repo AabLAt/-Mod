@@ -2,15 +2,18 @@ package com.example.rpgpower;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResultHolder;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
@@ -19,10 +22,12 @@ import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.boss.wither.WitherBoss;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.entity.monster.Zombie;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Snowball;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RenderGuiEvent;
 import net.minecraftforge.common.MinecraftForge;
@@ -51,7 +56,7 @@ import java.util.function.Supplier;
 public class RpgPowerMod {
     public static final String MODID = "rpgpower";
     public static final String NBT_POWER = "RpgPower";
-    public static final String NBT_MULTI = "RpgMultiplier"; // 倍率
+    public static final String NBT_MULTI = "RpgMultiplier";
     
     public static final DeferredRegister<Item> ITEMS = DeferredRegister.create(ForgeRegistries.ITEMS, MODID);
     public static final DeferredRegister<CreativeModeTab> TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
@@ -60,16 +65,16 @@ public class RpgPowerMod {
     public static final RegistryObject<Item> POJING = ITEMS.register("pojing", () -> new PowerPillItem(50));
     public static final RegistryObject<Item> XIAN = ITEMS.register("xian", () -> new PowerPillItem(1000));
     
-    // 新增：卷轴 和 小手枪
     public static final RegistryObject<Item> SCROLL = ITEMS.register("scroll", () -> new ScrollItem(new Item.Properties().stacksTo(1)));
     public static final RegistryObject<Item> PISTOL = ITEMS.register("pistol", () -> new GunItem(new Item.Properties().durability(1000)));
+    public static final RegistryObject<Item> ARENA = ITEMS.register("arena", () -> new ArenaItem(new Item.Properties()));
 
     public static final RegistryObject<CreativeModeTab> TAB = TABS.register("tab", () -> CreativeModeTab.builder()
             .title(Component.literal("战力 RPG"))
             .icon(() -> new ItemStack(XIAN.get()))
             .displayItems((params, output) -> {
                 output.accept(JUQI.get()); output.accept(POJING.get()); output.accept(XIAN.get());
-                output.accept(SCROLL.get()); output.accept(PISTOL.get());
+                output.accept(SCROLL.get()); output.accept(PISTOL.get()); output.accept(ARENA.get());
             }).build());
 
     public RpgPowerMod() {
@@ -80,9 +85,6 @@ public class RpgPowerMod {
         ModNetwork.register();
     }
 
-    // ================== 自定义物品 ==================
-    
-    // 丹药物品
     public static class PowerPillItem extends Item {
         private final int powerAmount;
         public PowerPillItem(int powerAmount) {
@@ -102,7 +104,6 @@ public class RpgPowerMod {
         }
     }
 
-    // 卷轴物品：右键查看战力
     public static class ScrollItem extends Item {
         public ScrollItem(Properties p) { super(p); }
         @Override
@@ -110,13 +111,13 @@ public class RpgPowerMod {
             if (!level.isClientSide) {
                 player.sendSystemMessage(Component.literal("§e=== 战力探查卷轴 ==="));
                 player.sendSystemMessage(Component.literal("§6总战力: §c" + PowerSystem.formatPower(PowerSystem.getPower(player))));
+                player.sendSystemMessage(Component.literal("§b当前倍率: §dx" + PowerSystem.getMultiplier(player)));
                 player.sendSystemMessage(Component.literal("§b当前境界: §d" + PowerSystem.getRealmName(PowerSystem.getPower(player))));
             }
             return InteractionResultHolder.success(player.getItemInHand(hand));
         }
     }
 
-    // 小手枪（用原版雪球发射器逻辑代替，无弹药限制）
     public static class GunItem extends Item {
         public GunItem(Properties p) { super(p); }
         @Override
@@ -124,13 +125,10 @@ public class RpgPowerMod {
             if (!level.isClientSide) {
                 Snowball bullet = new Snowball(level, player);
                 bullet.setPos(player.getX(), player.getEyeY() - 0.1, player.getZ());
-                bullet.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 3.0F, 1.0F); // 速度
-                
-                // 让子弹打人带战力加成（这里简单模拟，伤害 = 基础伤害 * 倍率）
+                bullet.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 3.0F, 1.0F);
                 int power = PowerSystem.getPower(player);
                 float damage = 5.0F + (power / 100.0F);
                 bullet.setBaseDamage(damage); 
-                
                 level.addFreshEntity(bullet);
                 level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.GENERIC_EXPLODE, SoundSource.PLAYERS, 0.5F, 2.0F);
             }
@@ -138,14 +136,46 @@ public class RpgPowerMod {
         }
     }
 
-    // ================== 核心系统与逻辑 ==================
+    public static class ArenaItem extends Item {
+        public ArenaItem(Properties p) { super(p); }
+        @Override
+        public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+            if (!level.isClientSide && level instanceof ServerLevel serverLevel) {
+                BlockPos center = player.blockPosition();
+                for (int x = -5; x <= 5; x++) {
+                    for (int z = -5; z <= 5; z++) {
+                        if (Math.abs(x) == 5 || Math.abs(z) == 5) {
+                            if (z == 5 && Math.abs(x) <= 1) continue;
+                            serverLevel.setBlockAndUpdate(center.offset(x, 0, z), Blocks.HAY_BLOCK.defaultBlockState());
+                            serverLevel.setBlockAndUpdate(center.offset(x, 1, z), Blocks.HAY_BLOCK.defaultBlockState());
+                        }
+                    }
+                }
+                for (int i = 1; i <= 10; i++) {
+                    Zombie zombie = EntityType.ZOMBIE.create(serverLevel);
+                    if (zombie != null) {
+                        zombie.moveTo(center.getX() + (i % 3) - 1, center.getY(), center.getZ() - (i % 5) + 2);
+                        zombie.setCustomName(Component.literal("§c" + i + " 阶怪"));
+                        zombie.setCustomNameVisible(true);
+                        zombie.getAttribute(Attributes.MAX_HEALTH).setBaseValue(20.0D * i);
+                        zombie.setHealth(20.0F * i);
+                        zombie.getAttribute(Attributes.ATTACK_DAMAGE).setBaseValue(2.0D * i);
+                        serverLevel.addFreshEntity(zombie);
+                    }
+                }
+                player.sendSystemMessage(Component.literal("§d【副本已生成】准备战斗！"));
+                level.playSound(null, player.getX(), player.getY(), player.getZ(), SoundEvents.ENDER_DRAGON_GROWL, SoundSource.PLAYERS, 1.0F, 1.0F);
+                if (!player.getAbilities().instabuild) player.getItemInHand(hand).shrink(1);
+            }
+            return InteractionResultHolder.sidedSuccess(player.getItemInHand(hand), level.isClientSide);
+        }
+    }
+
     public static class PowerSystem {
         private static final UUID ATK = UUID.fromString("8f0f1a10-0000-4000-8000-000000000001");
-        
         public static int getPower(Player p) { return p.getPersistentData().getInt(NBT_POWER); }
         public static int getMultiplier(Player p) { return Math.max(1, p.getPersistentData().getInt(NBT_MULTI)); }
 
-        // 战力格式化：个十百千万...无敌御天
         public static String formatPower(int power) {
             if (power < 10000) return power + "";
             String[] units = {"万", "亿", "兆", "京", "垓", "秭", "穰", "沟", "涧", "正", "载", "恒河沙", "无敌", "御天"};
@@ -172,10 +202,7 @@ public class RpgPowerMod {
             }
         }
 
-        public static void addPower(Player p, int amt) { 
-            setPower(p, getPower(p) + (amt * getMultiplier(p))); 
-        }
-
+        public static void addPower(Player p, int amt) { setPower(p, getPower(p) + (amt * getMultiplier(p))); }
         public static void applyModifiers(Player p) {
             int pow = getPower(p);
             AttributeInstance atk = p.getAttribute(Attributes.ATTACK_DAMAGE);
@@ -184,30 +211,27 @@ public class RpgPowerMod {
                 atk.addTransientModifier(new AttributeModifier(ATK, "rpg_atk", (pow / 100.0), AttributeModifier.Operation.ADDITION));
             }
         }
-
         public static int getRealmIndex(int p) {
             int[] t = {0, 10000, 100000, 1000000, 10000000, 100000000};
             int idx = 0;
             for (int i = 0; i < t.length; i++) if (p >= t[i]) idx = i;
             return idx;
         }
-
         public static String getRealmName(int p) {
             String[] names = {"凡人", "练气期", "筑基期", "金丹期", "元婴期", "大乘期"};
             return names[getRealmIndex(p)];
         }
     }
 
-    // ================== 事件监听 ==================
     @SubscribeEvent
     public void onLogin(PlayerEvent.PlayerLoggedInEvent e) {
         if (e.getEntity() instanceof ServerPlayer p) {
             PowerSystem.applyModifiers(p);
             ModNetwork.syncPower(p);
-            // 出生送小手枪和卷轴
             if (!p.getPersistentData().getBoolean("RpgFirstJoin")) {
                 p.addItem(new ItemStack(SCROLL.get()));
                 p.addItem(new ItemStack(PISTOL.get()));
+                p.addItem(new ItemStack(ARENA.get()));
                 p.getPersistentData().putBoolean("RpgFirstJoin", true);
             }
         }
@@ -222,14 +246,13 @@ public class RpgPowerMod {
         PowerSystem.applyModifiers(e.getEntity());
     }
 
-    // 挂机池：泡在水里加战力
     @SubscribeEvent
     public void onTick(TickEvent.PlayerTickEvent e) {
         if (e.phase == TickEvent.Phase.END && !e.player.level().isClientSide) {
             Player p = e.player;
             if (p.isInWater() && p.tickCount % 20 == 0) {
-                PowerSystem.addPower(p, 10); // 每秒加 10 点基础战力
-                p.displayClientMessage(Component.literal("§b挂机中...战力增加！"), true);
+                PowerSystem.addPower(p, 10);
+                p.displayClientMessage(Component.literal("§b挂机池中...战力增加！"), true);
             }
         }
     }
@@ -243,15 +266,12 @@ public class RpgPowerMod {
         else if (v instanceof WitherBoss) gain = 3000;
         else if (v instanceof Monster) gain = Math.max(1, (int) (v.getMaxHealth() / 2.0F));
         else return;
-        
         PowerSystem.addPower(p, gain);
-        // 杀怪增加倍率（极小概率）
         if (p.getRandom().nextFloat() < 0.05F) {
             int newMul = PowerSystem.getMultiplier(p) + 1;
             p.getPersistentData().putInt(NBT_MULTI, newMul);
             p.sendSystemMessage(Component.literal("§6【倍率提升】当前倍率: x" + newMul));
         }
-        p.displayClientMessage(Component.literal("§a击杀 " + v.getDisplayName().getString() + "，战力 +" + (gain * PowerSystem.getMultiplier(p))), true);
     }
 
     @SubscribeEvent
@@ -289,7 +309,6 @@ public class RpgPowerMod {
             }))));
     }
 
-    // ================== 网络同步 & HUD ==================
     public static class ModNetwork {
         private static final SimpleChannel CH = NetworkRegistry.newSimpleChannel(new ResourceLocation(MODID, "main"), () -> "1", "1"::equals, "1"::equals);
         public static void register() { CH.registerMessage(0, SyncPowerPacket.class, SyncPowerPacket::encode, SyncPowerPacket::decode, SyncPowerPacket::handle); }
@@ -319,4 +338,4 @@ public class RpgPowerMod {
             e.getGuiGraphics().drawString(mc.font, text, e.getWindow().getGuiScaledWidth() - mc.font.width(text) - 6, 6, 0xFFFFFF, true);
         }
     }
-}
+                            }
