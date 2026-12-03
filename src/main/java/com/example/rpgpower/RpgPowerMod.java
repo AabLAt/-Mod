@@ -338,4 +338,4 @@ public class RpgPowerMod {
             e.getGuiGraphics().drawString(mc.font, text, e.getWindow().getGuiScaledWidth() - mc.font.width(text) - 6, 6, 0xFFFFFF, true);
         }
     }
-                            }
+}
