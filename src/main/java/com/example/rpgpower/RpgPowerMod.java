@@ -72,21 +72,26 @@ public class RpgPowerMod {
         }
     }
 
-    // 手枪：发射雪球，伤害随战力提升
+    // 手枪：发射雪球，伤害随战力
     public static class GunItem extends Item {
-        public GunItem(Properties p) { super(p); }
-        @Override
-        public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
-            if (!level.isClientSide) {
-                Snowball bullet = new Snowball(level, player);
-                bullet.setPos(player.getX(), player.getEyeY(), player.getZ());
-                bullet.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 3.0F, 1.0F);
-                bullet.setBaseDamage(5.0F + (player.getPersistentData().getInt("Power") / 100.0F));
-                level.addFreshEntity(bullet);
-            }
-            return InteractionResultHolder.success(player.getItemInHand(hand));
+    public GunItem(Properties p) { super(p); }
+    @Override
+    public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
+        if (!level.isClientSide) {
+            // 改用箭矢作为子弹，因为箭可以设置伤害
+            net.minecraft.world.entity.projectile.Arrow bullet = new net.minecraft.world.entity.projectile.Arrow(level, player);
+            bullet.setPos(player.getX(), player.getEyeY(), player.getZ());
+            bullet.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 3.0F, 1.0F);
+            
+            // 根据战力设置伤害，战力越高伤害越高
+            bullet.setBaseDamage(5.0D + (player.getPersistentData().getInt("Power") / 100.0D));
+            
+            level.addFreshEntity(bullet);
+            level.playSound(null, player.getX(), player.getY(), player.getZ(), net.minecraft.sounds.SoundEvents.GENERIC_EXPLODE, net.minecraft.sounds.SoundSource.PLAYERS, 0.5F, 2.0F);
         }
+        return InteractionResultHolder.sidedSuccess(player.getItemInHand(hand), level.isClientSide);
     }
+}
 
     // 副本生成器：一键盖沙袋刷怪
     public static class ArenaItem extends Item {
